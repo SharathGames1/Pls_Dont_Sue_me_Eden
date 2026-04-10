@@ -169,6 +169,7 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
     u64 streamer_mask;
     std::mutex flush_guard;
     std::deque<u64> flushes_pending;
+    std::mutex pending_unregister_guard;
     std::vector<QueryCacheBase<Traits>::QueryLocation> pending_unregister;
 };
 
@@ -265,6 +266,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                                      pointer, pointer_timestamp] {
         if (True(query_base->flags & QueryFlagBits::IsInvalidated)) {
             if (!is_synced) [[likely]] {
+                std::scoped_lock lk(impl->pending_unregister_guard);
                 impl->pending_unregister.push_back(query_location);
             }
             return;
@@ -273,6 +275,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             LOG_ERROR(HW_GPU,
                       "Query report value not synchronized. Consider increasing GPU accuracy.");
             if (!is_synced) [[likely]] {
+                std::scoped_lock lk(impl->pending_unregister_guard);
                 impl->pending_unregister.push_back(query_location);
             }
             return;
@@ -288,6 +291,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             std::memcpy(pointer, &value, sizeof(value));
         }
         if (!is_synced) [[likely]] {
+            std::scoped_lock lk(impl->pending_unregister_guard);
             impl->pending_unregister.push_back(query_location);
         }
     });
@@ -334,8 +338,13 @@ void QueryCacheBase<Traits>::UnregisterPending() {
         return std::make_pair<u64, u32>(cur_addr >> Core::DEVICE_PAGEBITS,
                                         static_cast<u32>(cur_addr & Core::DEVICE_PAGEMASK));
     };
+    std::vector<QueryLocation> local_pending;
+    {
+        std::scoped_lock lk(impl->pending_unregister_guard);
+        local_pending.swap(impl->pending_unregister);
+    }
     std::scoped_lock lock(cache_mutex);
-    for (QueryLocation loc : impl->pending_unregister) {
+    for (QueryLocation loc : local_pending) {
         const auto [streamer_id, query_id] = loc.unpack();
         auto* streamer = impl->streamers[streamer_id];
         if (!streamer) [[unlikely]] {
@@ -354,7 +363,6 @@ void QueryCacheBase<Traits>::UnregisterPending() {
         }
         streamer->Free(query_id);
     }
-    impl->pending_unregister.clear();
 }
 
 template <typename Traits>
